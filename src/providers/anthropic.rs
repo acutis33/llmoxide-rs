@@ -1,0 +1,508 @@
+use crate::error::{Error, Result};
+use crate::providers::{ListModels, ProviderApi, ProviderClient};
+use crate::sse::drain_sse_frames;
+use crate::types::{
+    ContentPart, DEFAULT_ANTHROPIC_MODEL, Event, Message, Model, ModelInfo, Provider, Response,
+    ResponseRequest, Role, ToolCall, ToolSpec,
+};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use std::collections::HashMap;
+
+#[derive(Debug, Deserialize)]
+struct AnthropicModelsResponse {
+    data: Vec<AnthropicModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicModel {
+    id: String,
+    display_name: Option<String>,
+    created_at: Option<String>,
+    max_input_tokens: Option<u64>,
+    max_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AnthropicProvider;
+
+#[derive(Debug, Clone)]
+pub struct AnthropicApi {
+    api_key: String,
+    base_url: String,
+}
+
+impl AnthropicApi {
+    pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+            base_url: base_url.into(),
+        }
+    }
+}
+
+impl AnthropicProvider {
+    fn url(base_url: &str) -> String {
+        format!("{}/v1/messages", base_url.trim_end_matches('/'))
+    }
+
+    fn models_url(base_url: &str) -> String {
+        format!("{}/v1/models", base_url.trim_end_matches('/'))
+    }
+
+    fn system_from_messages(messages: &[Message]) -> Option<String> {
+        let mut out = String::new();
+        for m in messages {
+            if m.role != Role::System {
+                continue;
+            }
+            if let Some(t) = m.text_content() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&t);
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    fn messages_from_messages(messages: &[Message]) -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .filter_map(|m| {
+                let role = match m.role {
+                    Role::System => return None,
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::Tool => "user",
+                };
+
+                let content = m
+                    .content
+                    .iter()
+                    .map(|p| match p {
+                        ContentPart::Text(t) => serde_json::json!({
+                            "type": "text",
+                            "text": t
+                        }),
+                        ContentPart::ToolResult { id, content } => serde_json::json!({
+                            "type": "tool_result",
+                            "tool_use_id": id,
+                            "content": content.to_string(),
+                        }),
+                    })
+                    .collect::<Vec<_>>();
+
+                Some(serde_json::json!({
+                    "role": role,
+                    "content": content,
+                }))
+            })
+            .collect()
+    }
+
+    fn tools_from_tools(tools: &[ToolSpec]) -> Vec<serde_json::Value> {
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                })
+            })
+            .collect()
+    }
+
+    async fn resolve_model(http: &reqwest::Client, api_key: &str, base_url: &str) -> String {
+        match ListModels::list_models(&AnthropicProvider, http, api_key, base_url).await {
+            Ok(models) => models
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.to_string()),
+            Err(_) => DEFAULT_ANTHROPIC_MODEL.to_string(),
+        }
+    }
+
+    fn model_infos_from_response(resp: AnthropicModelsResponse) -> Vec<ModelInfo> {
+        resp.data
+            .into_iter()
+            .map(|m| ModelInfo {
+                id: m.id,
+                display_name: m.display_name,
+                provider: Provider::Anthropic,
+                created_at: m.created_at,
+                max_input_tokens: m.max_input_tokens.and_then(|n| u32::try_from(n).ok()),
+                max_output_tokens: m.max_tokens.and_then(|n| u32::try_from(n).ok()),
+            })
+            .collect()
+    }
+
+    fn extract_tool_calls(v: &serde_json::Value) -> Vec<ToolCall> {
+        let mut out: Vec<ToolCall> = Vec::new();
+        let Some(arr) = v.get("content").and_then(|x| x.as_array()) else {
+            return out;
+        };
+
+        for part in arr {
+            if part.get("type").and_then(|x| x.as_str()) != Some("tool_use") {
+                continue;
+            }
+            let id = part
+                .get("id")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+            let name = part
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let arguments = part
+                .get("input")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if name.is_empty() {
+                continue;
+            }
+            out.push(ToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+
+        out
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl ProviderApi for AnthropicApi {
+    fn provider(&self) -> Provider {
+        Provider::Anthropic
+    }
+
+    async fn send(&self, http: &reqwest::Client, req: ResponseRequest) -> Result<Response> {
+        AnthropicProvider
+            .send(http, &self.api_key, &self.base_url, req)
+            .await
+    }
+
+    async fn stream(
+        &self,
+        http: &reqwest::Client,
+        req: ResponseRequest,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Response> {
+        AnthropicProvider
+            .stream(http, &self.api_key, &self.base_url, req, on_event)
+            .await
+    }
+
+    async fn list_models(&self, http: &reqwest::Client) -> Result<Vec<ModelInfo>> {
+        AnthropicProvider
+            .list_models(http, &self.api_key, &self.base_url)
+            .await
+    }
+}
+
+impl ListModels for AnthropicProvider {
+    fn list_models(
+        &self,
+        http: &reqwest::Client,
+        api_key: &str,
+        base_url: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<ModelInfo>>> + Send {
+        let url = Self::models_url(base_url);
+        let http = http.clone();
+        let api_key = api_key.to_string();
+        async move {
+            let resp = http
+                .get(url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await?;
+
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(Error::Api {
+                    provider: Provider::Anthropic,
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+
+            let parsed: AnthropicModelsResponse = serde_json::from_str(&text)?;
+            Ok(Self::model_infos_from_response(parsed))
+        }
+    }
+}
+
+impl ProviderClient for AnthropicProvider {
+    async fn send(
+        &self,
+        http: &reqwest::Client,
+        api_key: &str,
+        base_url: &str,
+        req: ResponseRequest,
+    ) -> Result<Response> {
+        let url = Self::url(base_url);
+        let system = Self::system_from_messages(&req.messages);
+        let messages = Self::messages_from_messages(&req.messages);
+
+        let model = match req.model {
+            Some(m) => m.0,
+            None => Self::resolve_model(http, api_key, base_url).await,
+        };
+
+        let max_tokens = req.max_output_tokens.unwrap_or(1024);
+        let mut body = serde_json::json!({
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": messages,
+        });
+        if let Some(system) = system {
+            body["system"] = serde_json::json!(system);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = serde_json::json!(Self::tools_from_tools(&req.tools));
+        }
+
+        let resp = http
+            .post(url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                provider: Provider::Anthropic,
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        let mut out = String::new();
+        if let Some(arr) = v.get("content").and_then(|x| x.as_array()) {
+            for part in arr {
+                if part.get("type").and_then(|x| x.as_str()) == Some("text")
+                    && let Some(t) = part.get("text").and_then(|x| x.as_str())
+                {
+                    out.push_str(t);
+                }
+            }
+        }
+        let tool_calls = Self::extract_tool_calls(&v);
+
+        Ok(Response {
+            model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL)),
+            message: Message::text(Role::Assistant, out),
+            tool_calls,
+        })
+    }
+
+    async fn stream<F>(
+        &self,
+        http: &reqwest::Client,
+        api_key: &str,
+        base_url: &str,
+        req: ResponseRequest,
+        on_event: &mut F,
+    ) -> Result<Response>
+    where
+        F: FnMut(Event) + ?Sized,
+    {
+        let url = Self::url(base_url);
+        let system = Self::system_from_messages(&req.messages);
+        let messages = Self::messages_from_messages(&req.messages);
+
+        let model = match req.model {
+            Some(m) => m.0,
+            None => Self::resolve_model(http, api_key, base_url).await,
+        };
+
+        let max_tokens = req.max_output_tokens.unwrap_or(1024);
+        let mut body = serde_json::json!({
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": messages,
+            "stream": true,
+        });
+        if let Some(system) = system {
+            body["system"] = serde_json::json!(system);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = serde_json::json!(Self::tools_from_tools(&req.tools));
+        }
+
+        let resp = http
+            .post(url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await?;
+            return Err(Error::Api {
+                provider: Provider::Anthropic,
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+
+        let mut out = String::new();
+        // key: content block index (stringified), value: (tool_use_id, tool_name, raw_json)
+        let mut tool_calls: HashMap<String, (Option<String>, Option<String>, String)> =
+            HashMap::new();
+        let mut data_buf = String::new();
+        let mut frames = Vec::new();
+        let mut bytes = resp.bytes_stream();
+        while let Some(chunk) = bytes.next().await {
+            let chunk = chunk?;
+            let s = String::from_utf8_lossy(&chunk);
+            data_buf.push_str(&s);
+
+            drain_sse_frames(&mut data_buf, &mut frames)?;
+            for frame in frames.drain(..) {
+                let v: serde_json::Value = match serde_json::from_str(&frame.data) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+
+                let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if t == "content_block_start" {
+                    let idx = v
+                        .get("index")
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "0".to_string());
+                    if let Some(block) = v.get("content_block")
+                        && block.get("type").and_then(|x| x.as_str()) == Some("tool_use")
+                    {
+                        let id = block
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string());
+                        let name = block
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string());
+                        let raw = if let Some(input) = block.get("input") {
+                            input.to_string()
+                        } else {
+                            String::new()
+                        };
+                        tool_calls.insert(idx, (id, name, raw));
+                    }
+                } else if t == "content_block_delta" {
+                    if let Some(delta) = v.get("delta") {
+                        let dt = delta.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        if dt == "text_delta"
+                            && let Some(text) = delta.get("text").and_then(|x| x.as_str())
+                        {
+                            out.push_str(text);
+                            on_event(Event::TextDelta(text.to_string()));
+                        } else if dt == "input_json_delta"
+                            && let Some(partial) =
+                                delta.get("partial_json").and_then(|x| x.as_str())
+                        {
+                            let idx = v
+                                .get("index")
+                                .map(|x| x.to_string())
+                                .unwrap_or_else(|| "0".to_string());
+                            let entry =
+                                tool_calls.entry(idx).or_insert((None, None, String::new()));
+                            entry.2.push_str(partial);
+                        }
+                    }
+                } else if t == "content_block_stop" {
+                    let idx = v
+                        .get("index")
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "0".to_string());
+                    if let Some((id, name_opt, raw)) = tool_calls.remove(&idx) {
+                        let name = name_opt.unwrap_or_else(|| "tool".to_string());
+                        if !raw.is_empty()
+                            && let Ok(args) = serde_json::from_str::<serde_json::Value>(&raw)
+                        {
+                            on_event(Event::ToolCall(ToolCall {
+                                id,
+                                name,
+                                arguments: args,
+                            }));
+                        }
+                    }
+                } else if t == "message_stop" {
+                    // Flush any still-open tool blocks (best-effort).
+                    for (_idx, (id, name_opt, raw)) in tool_calls.drain() {
+                        let name = name_opt.unwrap_or_else(|| "tool".to_string());
+                        if !raw.is_empty()
+                            && let Ok(args) = serde_json::from_str::<serde_json::Value>(&raw)
+                        {
+                            on_event(Event::ToolCall(ToolCall {
+                                id: id.clone(),
+                                name,
+                                arguments: args,
+                            }));
+                        }
+                    }
+                    let resp = Response {
+                        model: Model::new(
+                            body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL),
+                        ),
+                        message: Message::text(Role::Assistant, out.clone()),
+                        tool_calls: Vec::new(),
+                    };
+                    on_event(Event::Completed(resp.clone()));
+                    return Ok(resp);
+                }
+            }
+        }
+
+        Ok(Response {
+            model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL)),
+            message: Message::text(Role::Assistant, out),
+            tool_calls: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_models_response_into_model_info() {
+        let json = r#"
+        {
+          "data": [
+            {
+              "id": "claude-x",
+              "display_name": "Claude X",
+              "created_at": "2026-01-01T00:00:00Z",
+              "max_input_tokens": 1000,
+              "max_tokens": 200
+            }
+          ],
+          "has_more": false
+        }
+        "#;
+
+        let parsed: AnthropicModelsResponse = serde_json::from_str(json).unwrap();
+        let infos = AnthropicProvider::model_infos_from_response(parsed);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].id, "claude-x");
+        assert_eq!(infos[0].display_name.as_deref(), Some("Claude X"));
+        assert_eq!(infos[0].created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(infos[0].max_input_tokens, Some(1000));
+        assert_eq!(infos[0].max_output_tokens, Some(200));
+    }
+}
