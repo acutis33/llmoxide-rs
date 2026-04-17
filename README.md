@@ -19,15 +19,15 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 Crate-root helpers return a `Prompt` handle. **`.send`**, **`.stream`**, and **`.list_models`**
 work on every provider the same way.
 
-**OpenAI**
+**Anthropic**
 
 `send`:
 
 ```rust
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let key = std::env::var("OPENAI_API_KEY")?;
-    let resp = llmoxide::openai(&key).send("Write a haiku about Rust.").await?;
+    let key = std::env::var("ANTHROPIC_API_KEY")?;
+    let resp = llmoxide::anthropic(&key).send("Write a haiku about Rust.").await?;
     if let Some(t) = resp.text() {
         println!("{t}");
     }
@@ -40,8 +40,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let key = std::env::var("OPENAI_API_KEY")?;
-    llmoxide::openai(&key)
+    let key = std::env::var("ANTHROPIC_API_KEY")?;
+    llmoxide::anthropic(&key)
         .stream("Write a haiku about Rust.", |ev| {
             if let llmoxide::Event::TextDelta(t) = ev {
                 print!("{t}");
@@ -52,13 +52,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-**Anthropic**
+Tools (crate **`llmoxide-tools`**) work the same on every provider; register schemas, then
+`run_with_tools_text` on a `Prompt`:
+
+```toml
+[dependencies]
+llmoxide = "0.1"
+llmoxide-tools = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde = { version = "1", features = ["derive"] }
+schemars = { version = "0.8", default-features = false, features = ["derive"] }
+```
+
+```rust
+use llmoxide_tools::{RunConfig, ToolMeta, ToolRegistry, ToolRunnerText};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+struct AddArgs {
+    a: i64,
+    b: i64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct AddResult {
+    sum: i64,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let key = std::env::var("ANTHROPIC_API_KEY")?;
+    let mut tools = ToolRegistry::new();
+    tools.register::<AddArgs, AddResult, _, _>(
+        ToolMeta::new("add").description("Add two integers."),
+        |args| async move { Ok(AddResult { sum: args.a + args.b }) },
+    );
+    let resp = llmoxide::anthropic(&key)
+        .run_with_tools_text(
+            "Use the add tool to compute 19 + 23. Reply with the number only.",
+            &tools,
+            RunConfig { max_rounds: 4 },
+        )
+        .await?;
+    println!("{}", resp.text().unwrap_or_default());
+    Ok(())
+}
+```
+
+**OpenAI**
+
+`send`:
 
 ```rust
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let key = std::env::var("ANTHROPIC_API_KEY")?;
-    let resp = llmoxide::anthropic(&key).send("Write a haiku about Rust.").await?;
+    let key = std::env::var("OPENAI_API_KEY")?;
+    let resp = llmoxide::openai(&key).send("Write a haiku about Rust.").await?;
     if let Some(t) = resp.text() {
         println!("{t}");
     }
@@ -113,8 +163,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let key = std::env::var("OPENAI_API_KEY")?;
-    let _models = llmoxide::openai(&key).list_models().await?;
+    let key = std::env::var("ANTHROPIC_API_KEY")?;
+    let _models = llmoxide::anthropic(&key).list_models().await?;
     Ok(())
 }
 ```
@@ -132,13 +182,13 @@ Binary name: **`llmoxide`** (package **`llmoxide-cli`**).
 cargo install llmoxide-cli
 ```
 
-Examples (`-o` OpenAI, `-a` Anthropic, `-g` Gemini, `-l` Ollama):
+Examples (`-a` Anthropic, `-o` OpenAI, `-g` Gemini, `-l` Ollama):
 
 ```bash
+ANTHROPIC_API_KEY=... llmoxide -a send "Write a haiku about Rust."
 ANTHROPIC_API_KEY=... llmoxide -a chat
 OPENAI_API_KEY=... llmoxide -o send "Write a haiku about Rust."
 OPENAI_API_KEY=... llmoxide -o stream "Write a haiku about Rust."
-ANTHROPIC_API_KEY=... llmoxide -a send "Write a haiku about Rust."
 GEMINI_API_KEY=... llmoxide -g send "Write a haiku about Rust."
 llmoxide -l send "Write a haiku about Rust."
 ```
@@ -151,4 +201,7 @@ Opt-in network tests (`#[ignore]`). Use a local `.env` (see `.env.example`), the
 
 ```bash
 cargo test --test live_providers -- --ignored --nocapture
+cargo test -p llmoxide-tools --test live_add_tools -- --ignored --nocapture
 ```
+
+The second command exercises **tool calling** (`add`) against OpenAI, Anthropic, Gemini, and Ollama (set `LLMOXIDE_TEST_OLLAMA=1` or `OLLAMA_HOST` for local Ollama; use a model that supports tools).

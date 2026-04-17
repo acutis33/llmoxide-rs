@@ -31,10 +31,20 @@ pub enum Role {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ContentPart {
     Text(String),
+    /// A provider-agnostic tool call. Some providers require that tool calls are part of the
+    /// conversation history so tool results can reference them.
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
     /// A provider-agnostic tool result. Provider adapters will format this appropriately.
     ToolResult {
         /// Tool call id / tool use id (provider-specific meaning).
         id: String,
+        /// Function name (e.g. Gemini `functionResponse.name`). Optional for OpenAI/Anthropic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        function_name: Option<String>,
         content: serde_json::Value,
     },
 }
@@ -58,7 +68,39 @@ impl Message {
             role: Role::Tool,
             content: vec![ContentPart::ToolResult {
                 id: id.into(),
+                function_name: None,
                 content,
+            }],
+        }
+    }
+
+    /// Tool result including the function name (needed for providers like Gemini).
+    pub fn tool_result_named(
+        id: impl Into<String>,
+        function_name: impl Into<String>,
+        content: serde_json::Value,
+    ) -> Self {
+        Self {
+            role: Role::Tool,
+            content: vec![ContentPart::ToolResult {
+                id: id.into(),
+                function_name: Some(function_name.into()),
+                content,
+            }],
+        }
+    }
+
+    pub fn tool_call(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: serde_json::Value,
+    ) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments,
             }],
         }
     }
@@ -68,6 +110,7 @@ impl Message {
         for part in &self.content {
             match part {
                 ContentPart::Text(t) => out.push_str(t),
+                ContentPart::ToolCall { .. } => {}
                 ContentPart::ToolResult { .. } => {}
             }
         }
@@ -155,7 +198,7 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCall {
     pub id: Option<String>,
     pub name: String,

@@ -63,51 +63,74 @@ impl OpenAiProvider {
     }
 
     fn input_from_messages(messages: &[Message]) -> Vec<serde_json::Value> {
-        messages
-            .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                    Role::Tool => "tool",
-                };
+        // OpenAI Responses API does not accept role = "tool" in `input`.
+        // Tool outputs are represented as `function_call_output` items keyed by call_id.
+        let mut out: Vec<serde_json::Value> = Vec::new();
 
-                let part_type = match m.role {
-                    Role::Assistant => "output_text",
-                    Role::System | Role::User | Role::Tool => "input_text",
-                };
-                let mut tool_call_id: Option<String> = None;
-                let content = m
-                    .content
-                    .iter()
-                    .map(|p| match p {
-                        ContentPart::Text(t) => serde_json::json!({
-                            "type": part_type,
-                            "text": t
-                        }),
-                        ContentPart::ToolResult { id, content } => {
-                            tool_call_id = Some(id.clone());
-                            serde_json::json!({
-                                "type": part_type,
-                                "text": content.to_string(),
-                            })
+        for m in messages {
+            match m.role {
+                Role::Tool => {
+                    for part in &m.content {
+                        if let ContentPart::ToolResult { id, content, .. } = part {
+                            out.push(serde_json::json!({
+                                "type": "function_call_output",
+                                "call_id": id,
+                                "output": content.to_string(),
+                            }));
                         }
-                    })
-                    .collect::<Vec<_>>();
-
-                let mut msg = serde_json::json!({
-                    "role": role,
-                    "content": content,
-                });
-                if m.role == Role::Tool
-                    && let Some(id) = tool_call_id
-                {
-                    msg["tool_call_id"] = serde_json::json!(id);
+                    }
                 }
-                msg
-            })
-            .collect()
+                Role::System | Role::User | Role::Assistant => {
+                    let role = match m.role {
+                        Role::System => "system",
+                        Role::User => "user",
+                        Role::Assistant => "assistant",
+                        Role::Tool => unreachable!(),
+                    };
+                    let part_type = match m.role {
+                        Role::Assistant => "output_text",
+                        Role::System | Role::User => "input_text",
+                        Role::Tool => unreachable!(),
+                    };
+                    // Some assistant messages may contain tool calls; those must be sent as
+                    // function_call items (not role messages) so function_call_output can refer
+                    // to them by call_id.
+                    for part in &m.content {
+                        if let ContentPart::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } = part
+                        {
+                            out.push(serde_json::json!({
+                                "type": "function_call",
+                                "call_id": id,
+                                "name": name,
+                                "arguments": arguments.to_string(),
+                            }));
+                        }
+                    }
+
+                    let content = m
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Text(t) => Some(serde_json::json!({
+                                "type": part_type,
+                                "text": t
+                            })),
+                            ContentPart::ToolCall { .. } => None,
+                            ContentPart::ToolResult { .. } => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if !content.is_empty() {
+                        out.push(serde_json::json!({ "role": role, "content": content }));
+                    }
+                }
+            }
+        }
+
+        out
     }
 
     fn tools_from_tools(tools: &[ToolSpec]) -> Vec<serde_json::Value> {
@@ -162,6 +185,13 @@ impl OpenAiProvider {
     }
 
     fn extract_output_text(v: &serde_json::Value) -> String {
+        // Streaming `response.completed` events wrap the resource in `{ type, response, ... }`.
+        let v = if v.get("type").and_then(|x| x.as_str()) == Some("response.completed") {
+            v.get("response").unwrap_or(v)
+        } else {
+            v
+        };
+
         if let Some(s) = v.get("output_text").and_then(|x| x.as_str())
             && !s.trim().is_empty()
         {
@@ -174,6 +204,10 @@ impl OpenAiProvider {
         };
 
         for item in items {
+            if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                out.push_str(t);
+                continue;
+            }
             let Some(content) = item.get("content").and_then(|x| x.as_array()) else {
                 continue;
             };
@@ -188,8 +222,52 @@ impl OpenAiProvider {
         out
     }
 
+    /// `output_item` / `output[]` entry with `type: "message"` (streaming `response.output_item.done`).
+    fn text_from_message_output_item(item: &serde_json::Value) -> String {
+        let mut s = String::new();
+        let Some(content) = item.get("content").and_then(|c| c.as_array()) else {
+            return s;
+        };
+        for part in content {
+            if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                s.push_str(t);
+            }
+        }
+        s
+    }
+
+    fn emit_assistant_text_tail<F: FnMut(Event) + ?Sized>(
+        out: &mut String,
+        full: &str,
+        on_event: &mut F,
+    ) {
+        if full.is_empty() {
+            return;
+        }
+        if out.is_empty() {
+            out.push_str(full);
+            on_event(Event::TextDelta(full.to_string()));
+        } else if full.len() > out.len() && full.starts_with(out.as_str()) {
+            let rest = &full[out.len()..];
+            out.push_str(rest);
+            if !rest.is_empty() {
+                on_event(Event::TextDelta(rest.to_string()));
+            }
+        } else if full != out.as_str() {
+            out.clear();
+            out.push_str(full);
+            on_event(Event::TextDelta(full.to_string()));
+        }
+    }
+
     fn extract_tool_calls(v: &serde_json::Value) -> Vec<ToolCall> {
         let mut out: Vec<ToolCall> = Vec::new();
+
+        let v = if v.get("type").and_then(|x| x.as_str()) == Some("response.completed") {
+            v.get("response").unwrap_or(v)
+        } else {
+            v
+        };
 
         // Responses API shape: { output: [ { type: "function_call", id, name, arguments }, ... ] }
         if let Some(items) = v.get("output").and_then(|x| x.as_array()) {
@@ -199,8 +277,9 @@ impl OpenAiProvider {
                     continue;
                 }
                 let id = item
-                    .get("id")
+                    .get("call_id")
                     .and_then(|x| x.as_str())
+                    .or_else(|| item.get("id").and_then(|x| x.as_str()))
                     .map(|s| s.to_string());
                 let name = item
                     .get("name")
@@ -443,7 +522,8 @@ impl ProviderClient for OpenAiProvider {
 
             drain_sse_frames(&mut data_buf, &mut frames)?;
             for frame in frames.drain(..) {
-                if frame.data == "[DONE]" {
+                let data_trim = frame.data.trim();
+                if data_trim == "[DONE]" || data_trim.starts_with("[DONE]") {
                     return Ok(Response {
                         model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OPENAI_MODEL)),
                         message: Message::text(Role::Assistant, out),
@@ -451,19 +531,57 @@ impl ProviderClient for OpenAiProvider {
                     });
                 }
 
-                let ev = frame.event.as_deref().unwrap_or("");
+                let v: Option<serde_json::Value> = serde_json::from_str(&frame.data).ok();
+                let ev = frame
+                    .event
+                    .as_deref()
+                    .filter(|e| !e.is_empty())
+                    .or_else(|| {
+                        v.as_ref()
+                            .and_then(|val| val.get("type").and_then(|x| x.as_str()))
+                    })
+                    .unwrap_or("");
+
+                if ev == "error" || ev == "response.error" {
+                    return Err(Error::InvalidInput(
+                        format!("openai stream error event: {}", frame.data).into(),
+                    ));
+                }
+
                 if ev == "response.output_text.delta" {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&frame.data)
-                        && let Some(delta) = v.get("delta").and_then(|x| x.as_str())
+                    if let Some(val) = &v {
+                        let delta = val.get("delta").and_then(|x| x.as_str()).or_else(|| {
+                            val.get("delta")
+                                .and_then(|d| d.get("text"))
+                                .and_then(|x| x.as_str())
+                        });
+                        if let Some(delta) = delta {
+                            out.push_str(delta);
+                            on_event(Event::TextDelta(delta.to_string()));
+                        }
+                    }
+                } else if ev == "response.output_text.done" {
+                    if let Some(val) = &v
+                        && let Some(t) = val.get("text").and_then(|x| x.as_str())
                     {
-                        out.push_str(delta);
-                        on_event(Event::TextDelta(delta.to_string()));
+                        Self::emit_assistant_text_tail(&mut out, t, on_event);
+                    }
+                } else if ev == "response.output_item.done" {
+                    if let Some(val) = &v
+                        && let Some(item) = val.get("item")
+                        && item.get("type").and_then(|x| x.as_str()) == Some("message")
+                    {
+                        let t = Self::text_from_message_output_item(item);
+                        Self::emit_assistant_text_tail(&mut out, t.as_str(), on_event);
                     }
                 } else if ev == "response.output_item.added" {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&frame.data)
-                        && let Some(item) = v.get("item")
+                    if let Some(val) = &v
+                        && let Some(item) = val.get("item")
                         && item.get("type").and_then(|x| x.as_str()) == Some("function_call")
-                        && let Some(id) = item.get("id").and_then(|x| x.as_str())
+                        && let Some(id) = item
+                            .get("call_id")
+                            .and_then(|x| x.as_str())
+                            .or_else(|| item.get("id").and_then(|x| x.as_str()))
                     {
                         let name = item
                             .get("name")
@@ -477,9 +595,9 @@ impl ProviderClient for OpenAiProvider {
                         tool_calls.insert(id.to_string(), (name, args));
                     }
                 } else if ev == "response.function_call_arguments.delta" {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&frame.data)
-                        && let Some(call_id) = v.get("call_id").and_then(|x| x.as_str())
-                        && let Some(delta) = v.get("delta").and_then(|x| x.as_str())
+                    if let Some(val) = &v
+                        && let Some(call_id) = val.get("call_id").and_then(|x| x.as_str())
+                        && let Some(delta) = val.get("delta").and_then(|x| x.as_str())
                     {
                         let entry = tool_calls
                             .entry(call_id.to_string())
@@ -487,8 +605,8 @@ impl ProviderClient for OpenAiProvider {
                         entry.1.push_str(delta);
                     }
                 } else if ev == "response.function_call_arguments.done" {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&frame.data)
-                        && let Some(call_id) = v.get("call_id").and_then(|x| x.as_str())
+                    if let Some(val) = &v
+                        && let Some(call_id) = val.get("call_id").and_then(|x| x.as_str())
                         && let Some((name_opt, raw_args)) = tool_calls.remove(call_id)
                     {
                         // Best-effort: some streams send name earlier; if missing, keep a placeholder.
@@ -502,6 +620,17 @@ impl ProviderClient for OpenAiProvider {
                         }
                     }
                 } else if ev == "response.completed" {
+                    // Some streams omit `response.output_text.delta` and only include the final
+                    // transcript on `response.completed`. Recover text so callers see content.
+                    let mut message_text = out.clone();
+                    if let Some(val) = &v {
+                        let extracted = Self::extract_output_text(val);
+                        if !extracted.trim().is_empty() && extracted.len() > message_text.len() {
+                            message_text = extracted;
+                        }
+                    }
+                    Self::emit_assistant_text_tail(&mut out, message_text.as_str(), on_event);
+
                     let resp = Response {
                         model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OPENAI_MODEL)),
                         message: Message::text(Role::Assistant, out.clone()),
@@ -524,6 +653,36 @@ impl ProviderClient for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_output_text_unwraps_response_completed_event() {
+        let json = r#"{
+            "type": "response.completed",
+            "sequence_number": 9,
+            "response": {
+                "output_text": "42"
+            }
+        }"#;
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(OpenAiProvider::extract_output_text(&v), "42");
+    }
+
+    #[test]
+    fn extract_output_text_from_message_output_items() {
+        let json = r#"{
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        { "type": "output_text", "text": "hi" }
+                    ]
+                }
+            ]
+        }"#;
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(OpenAiProvider::extract_output_text(&v), "hi");
+    }
 
     #[test]
     fn parses_models_response_into_model_info() {

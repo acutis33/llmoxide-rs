@@ -3,7 +3,7 @@ use crate::providers::{ListModels, ProviderApi, ProviderClient};
 use crate::sse::drain_sse_frames;
 use crate::types::{
     ContentPart, DEFAULT_GEMINI_MODEL, Event, Message, Model, ModelInfo, Provider, Response,
-    ResponseRequest, Role, ToolSpec,
+    ResponseRequest, Role, ToolCall, ToolSpec,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -45,9 +45,20 @@ struct Content {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Part {
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    function_call: Option<FunctionCallPart>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FunctionCallPart {
+    name: String,
+    #[serde(default)]
+    args: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,37 +114,74 @@ impl GeminiProvider {
         )
     }
 
+    fn gemini_args(arguments: &serde_json::Value) -> serde_json::Value {
+        match arguments {
+            serde_json::Value::String(s) => {
+                serde_json::from_str(s).unwrap_or(serde_json::Value::Object(Default::default()))
+            }
+            v => v.clone(),
+        }
+    }
+
+    /// Gemini roles: `user` / `model`. Tool results are sent as `user` turns with `functionResponse` parts.
     fn contents_from_messages(messages: &[Message]) -> Vec<serde_json::Value> {
-        messages
-            .iter()
-            .filter_map(|m| {
-                let role = match m.role {
-                    Role::System => "user",
-                    Role::User => "user",
-                    Role::Assistant => "model",
-                    Role::Tool => "model",
-                };
+        let mut out = Vec::new();
+        for m in messages {
+            let role = match m.role {
+                Role::System | Role::User | Role::Tool => "user",
+                Role::Assistant => "model",
+            };
 
-                let text = m
-                    .content
-                    .iter()
-                    .map(|p| match p {
-                        ContentPart::Text(t) => t.as_str().to_string(),
-                        ContentPart::ToolResult { content, .. } => content.to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
-
-                if text.is_empty() {
-                    return None;
+            let mut parts: Vec<serde_json::Value> = Vec::new();
+            for p in &m.content {
+                match p {
+                    ContentPart::Text(t) => {
+                        if !t.is_empty() {
+                            parts.push(serde_json::json!({ "text": t }));
+                        }
+                    }
+                    ContentPart::ToolCall {
+                        name, arguments, ..
+                    } => {
+                        parts.push(serde_json::json!({
+                            "functionCall": {
+                                "name": name,
+                                "args": Self::gemini_args(arguments)
+                            }
+                        }));
+                    }
+                    ContentPart::ToolResult {
+                        function_name,
+                        content,
+                        ..
+                    } => {
+                        let Some(fname) = function_name
+                            .as_ref()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        parts.push(serde_json::json!({
+                            "functionResponse": {
+                                "name": fname,
+                                "response": content
+                            }
+                        }));
+                    }
                 }
+            }
 
-                Some(serde_json::json!({
-                    "role": role,
-                    "parts": [{ "text": text }],
-                }))
-            })
-            .collect()
+            if parts.is_empty() {
+                continue;
+            }
+
+            out.push(serde_json::json!({
+                "role": role,
+                "parts": parts
+            }));
+        }
+        out
     }
 
     fn tools_from_tools(tools: &[ToolSpec]) -> Vec<serde_json::Value> {
@@ -169,6 +217,28 @@ impl GeminiProvider {
                     out.push_str(t);
                 }
             }
+        }
+        out
+    }
+
+    fn extract_tool_calls(resp: &GenerateContentResponse) -> Vec<ToolCall> {
+        let mut out = Vec::new();
+        let Some(c) = resp.candidates.first() else {
+            return out;
+        };
+        for (i, p) in c.content.parts.iter().enumerate() {
+            let Some(fc) = &p.function_call else {
+                continue;
+            };
+            let args = fc
+                .args
+                .clone()
+                .unwrap_or(serde_json::Value::Object(Default::default()));
+            out.push(ToolCall {
+                id: Some(format!("gemini:{}:{i}", fc.name)),
+                name: fc.name.clone(),
+                arguments: args,
+            });
         }
         out
     }
@@ -281,10 +351,11 @@ impl ProviderClient for GeminiProvider {
 
         let parsed: GenerateContentResponse = serde_json::from_str(&text)?;
         let out = Self::extract_text(&parsed);
+        let tool_calls = Self::extract_tool_calls(&parsed);
         Ok(Response {
             model: Model::new(model),
             message: Message::text(Role::Assistant, out),
-            tool_calls: Vec::new(),
+            tool_calls,
         })
     }
 
@@ -329,6 +400,8 @@ impl ProviderClient for GeminiProvider {
         }
 
         let mut out = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut last_tool_emit = String::new();
         let mut buf = String::new();
         let mut frames = Vec::new();
         let mut bytes = resp.bytes_stream();
@@ -347,13 +420,24 @@ impl ProviderClient for GeminiProvider {
                     out.push_str(&delta);
                     on_event(Event::TextDelta(delta));
                 }
+                let calls = Self::extract_tool_calls(&parsed);
+                if !calls.is_empty() {
+                    tool_calls = calls;
+                    let sig = serde_json::to_string(&tool_calls).unwrap_or_default();
+                    if sig != last_tool_emit {
+                        last_tool_emit = sig;
+                        for c in &tool_calls {
+                            on_event(Event::ToolCall(c.clone()));
+                        }
+                    }
+                }
             }
         }
 
         let resp = Response {
             model: Model::new(model),
             message: Message::text(Role::Assistant, out),
-            tool_calls: Vec::new(),
+            tool_calls,
         };
         on_event(Event::Completed(resp.clone()));
         Ok(resp)
@@ -418,5 +502,34 @@ mod tests {
         "#;
         let parsed: GenerateContentResponse = serde_json::from_str(json).unwrap();
         assert_eq!(GeminiProvider::extract_text(&parsed), "hello world");
+    }
+
+    #[test]
+    fn extract_tool_calls_from_generate_content_response() {
+        let json = r#"
+        {
+          "candidates": [
+            {
+              "content": {
+                "parts": [
+                  {
+                    "functionCall": {
+                      "name": "add",
+                      "args": { "a": 19, "b": 23 }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+        "#;
+        let parsed: GenerateContentResponse = serde_json::from_str(json).unwrap();
+        let calls = GeminiProvider::extract_tool_calls(&parsed);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "add");
+        assert_eq!(calls[0].arguments["a"], 19);
+        assert_eq!(calls[0].arguments["b"], 23);
+        assert!(calls[0].id.as_deref().unwrap().starts_with("gemini:add:"));
     }
 }

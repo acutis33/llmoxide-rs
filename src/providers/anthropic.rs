@@ -66,6 +66,15 @@ impl AnthropicProvider {
         if out.is_empty() { None } else { Some(out) }
     }
 
+    fn tool_use_input(arguments: &serde_json::Value) -> serde_json::Value {
+        match arguments {
+            serde_json::Value::String(s) => {
+                serde_json::from_str(s).unwrap_or(serde_json::Value::Object(Default::default()))
+            }
+            v => v.clone(),
+        }
+    }
+
     fn messages_from_messages(messages: &[Message]) -> Vec<serde_json::Value> {
         messages
             .iter()
@@ -85,7 +94,17 @@ impl AnthropicProvider {
                             "type": "text",
                             "text": t
                         }),
-                        ContentPart::ToolResult { id, content } => serde_json::json!({
+                        ContentPart::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => serde_json::json!({
+                            "type": "tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": Self::tool_use_input(arguments),
+                        }),
+                        ContentPart::ToolResult { id, content, .. } => serde_json::json!({
                             "type": "tool_result",
                             "tool_use_id": id,
                             "content": content.to_string(),
@@ -504,5 +523,47 @@ mod tests {
         assert_eq!(infos[0].created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(infos[0].max_input_tokens, Some(1000));
         assert_eq!(infos[0].max_output_tokens, Some(200));
+    }
+
+    #[test]
+    fn serializes_tool_use_and_tool_result_for_messages_api() {
+        let messages = vec![
+            Message::text(Role::User, "Add 1 and 2."),
+            Message::tool_call("toolu_01ABC", "add", serde_json::json!({ "a": 1, "b": 2 })),
+            Message::tool_result_named("toolu_01ABC", "add", serde_json::json!({ "sum": 3 })),
+        ];
+
+        let out = AnthropicProvider::messages_from_messages(&messages);
+        assert_eq!(out.len(), 3);
+
+        assert_eq!(out[0]["role"], "user");
+        let u0 = out[0]["content"].as_array().unwrap();
+        assert_eq!(u0[0]["type"], "text");
+        assert_eq!(u0[0]["text"], "Add 1 and 2.");
+
+        assert_eq!(out[1]["role"], "assistant");
+        let a1 = out[1]["content"].as_array().unwrap();
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a1[0]["type"], "tool_use");
+        assert_eq!(a1[0]["id"], "toolu_01ABC");
+        assert_eq!(a1[0]["name"], "add");
+        assert_eq!(a1[0]["input"]["a"], 1);
+        assert_eq!(a1[0]["input"]["b"], 2);
+
+        assert_eq!(out[2]["role"], "user");
+        let u2 = out[2]["content"].as_array().unwrap();
+        assert_eq!(u2.len(), 1);
+        assert_eq!(u2[0]["type"], "tool_result");
+        assert_eq!(u2[0]["tool_use_id"], "toolu_01ABC");
+        assert!(u2[0]["content"].as_str().is_some());
+    }
+
+    #[test]
+    fn serializes_tool_use_when_arguments_are_json_string() {
+        let m = Message::tool_call("toolu_xyz", "add", serde_json::json!("{\"a\":5,\"b\":7}"));
+        let out = AnthropicProvider::messages_from_messages(&[m]);
+        let block = &out[0]["content"].as_array().unwrap()[0];
+        assert_eq!(block["input"]["a"], 5);
+        assert_eq!(block["input"]["b"], 7);
     }
 }

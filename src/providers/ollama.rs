@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::providers::{ListModels, ProviderApi, ProviderClient};
 use crate::types::{
     ContentPart, DEFAULT_OLLAMA_MODEL, Event, Message, Model, ModelInfo, Provider, Response,
-    ResponseRequest, Role,
+    ResponseRequest, Role, ToolCall, ToolSpec,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -37,7 +37,40 @@ struct OllamaChatStreamChunk {
 struct OllamaMessage {
     #[allow(dead_code)]
     role: String,
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Vec<OllamaWireToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaWireToolCall {
+    function: OllamaWireToolFunction,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaWireToolFunction {
+    #[serde(default)]
+    index: Option<u64>,
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+fn normalize_tool_arguments(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::String(s))
+        }
+        other => other,
+    }
+}
+
+fn tool_result_content_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,31 +98,130 @@ impl OllamaProvider {
         format!("{}/api/chat", base_url.trim_end_matches('/'))
     }
 
-    fn messages_from_messages(messages: &[Message]) -> Vec<serde_json::Value> {
-        messages
+    fn tools_from_specs(tools: &[ToolSpec]) -> Vec<serde_json::Value> {
+        tools
             .iter()
-            .filter_map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                    Role::Tool => "assistant",
-                };
-                let text = m
-                    .content
-                    .iter()
-                    .map(|p| match p {
-                        ContentPart::Text(t) => t.to_string(),
-                        ContentPart::ToolResult { content, .. } => content.to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
-                if text.is_empty() {
-                    return None;
-                }
-                Some(serde_json::json!({ "role": role, "content": text }))
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description.as_deref().unwrap_or(""),
+                        "parameters": t.parameters,
+                    }
+                })
             })
             .collect()
+    }
+
+    fn wire_tool_calls_to_tool_calls(wire: &[OllamaWireToolCall]) -> Vec<ToolCall> {
+        wire.iter()
+            .enumerate()
+            .map(|(i, tc)| ToolCall {
+                id: Some(format!("ollama-{}", tc.function.index.unwrap_or(i as u64))),
+                name: tc.function.name.clone(),
+                arguments: normalize_tool_arguments(tc.function.arguments.clone()),
+            })
+            .collect()
+    }
+
+    fn merge_tool_calls_unique(acc: &mut Vec<ToolCall>, incoming: Vec<ToolCall>) {
+        for tc in incoming {
+            let dup = acc
+                .iter()
+                .any(|e| e.name == tc.name && e.arguments == tc.arguments);
+            if !dup {
+                acc.push(tc);
+            }
+        }
+    }
+
+    /// Maps [`Message`] history to Ollama `/api/chat` messages (including tools and `tool_calls`).
+    fn messages_for_chat(messages: &[Message]) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        for m in messages {
+            match m.role {
+                Role::System | Role::User => {
+                    let text: String = m
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let role = if m.role == Role::System {
+                        "system"
+                    } else {
+                        "user"
+                    };
+                    out.push(serde_json::json!({ "role": role, "content": text }));
+                }
+                Role::Assistant => {
+                    let mut text = String::new();
+                    let mut tool_calls_json = Vec::new();
+                    let mut tc_idx = 0u64;
+                    for part in &m.content {
+                        match part {
+                            ContentPart::Text(t) => text.push_str(t),
+                            ContentPart::ToolCall {
+                                id: _,
+                                name,
+                                arguments,
+                            } => {
+                                tool_calls_json.push(serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "index": tc_idx,
+                                        "name": name,
+                                        "arguments": arguments,
+                                    }
+                                }));
+                                tc_idx += 1;
+                            }
+                            ContentPart::ToolResult { .. } => {}
+                        }
+                    }
+                    if text.is_empty() && tool_calls_json.is_empty() {
+                        continue;
+                    }
+                    let mut msg = serde_json::json!({ "role": "assistant" });
+                    if !text.is_empty() {
+                        msg["content"] = serde_json::json!(text);
+                    }
+                    if !tool_calls_json.is_empty() {
+                        msg["tool_calls"] = serde_json::json!(tool_calls_json);
+                    }
+                    out.push(msg);
+                }
+                Role::Tool => {
+                    for part in &m.content {
+                        let ContentPart::ToolResult {
+                            id,
+                            function_name,
+                            content,
+                        } = part
+                        else {
+                            continue;
+                        };
+                        let tool_name = function_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(id.as_str());
+                        out.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_name": tool_name,
+                            "content": tool_result_content_string(content),
+                        }));
+                    }
+                }
+            }
+        }
+        out
     }
 
     async fn resolve_model(http: &reqwest::Client, base_url: &str) -> String {
@@ -175,21 +307,22 @@ impl ProviderClient for OllamaProvider {
         base_url: &str,
         req: ResponseRequest,
     ) -> Result<Response> {
-        // Ollama tool/function calling is not currently modeled in llmoxide.
-        // Ignore req.tools for now.
         let model = match req.model {
             Some(m) => m.0,
             None => Self::resolve_model(http, base_url).await,
         };
 
         let url = Self::chat_url(base_url);
-        let messages = Self::messages_from_messages(&req.messages);
+        let messages = Self::messages_for_chat(&req.messages);
 
         let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
             "stream": false,
         });
+        if !req.tools.is_empty() {
+            body["tools"] = serde_json::json!(Self::tools_from_specs(&req.tools));
+        }
         if let Some(max) = req.max_output_tokens {
             body["options"] = serde_json::json!({ "num_predict": max });
         }
@@ -206,10 +339,11 @@ impl ProviderClient for OllamaProvider {
         }
 
         let parsed: OllamaChatResponse = serde_json::from_str(&text)?;
+        let tool_calls = Self::wire_tool_calls_to_tool_calls(&parsed.message.tool_calls);
         Ok(Response {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OLLAMA_MODEL)),
             message: Message::text(Role::Assistant, parsed.message.content),
-            tool_calls: Vec::new(),
+            tool_calls,
         })
     }
 
@@ -224,21 +358,22 @@ impl ProviderClient for OllamaProvider {
     where
         F: FnMut(Event) + ?Sized,
     {
-        // Ollama tool/function calling is not currently modeled in llmoxide.
-        // Ignore req.tools for now.
         let model = match req.model {
             Some(m) => m.0,
             None => Self::resolve_model(http, base_url).await,
         };
 
         let url = Self::chat_url(base_url);
-        let messages = Self::messages_from_messages(&req.messages);
+        let messages = Self::messages_for_chat(&req.messages);
 
         let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
             "stream": true,
         });
+        if !req.tools.is_empty() {
+            body["tools"] = serde_json::json!(Self::tools_from_specs(&req.tools));
+        }
         if let Some(max) = req.max_output_tokens {
             body["options"] = serde_json::json!({ "num_predict": max });
         }
@@ -255,6 +390,7 @@ impl ProviderClient for OllamaProvider {
         }
 
         let mut out = String::new();
+        let mut stream_tool_calls: Vec<ToolCall> = Vec::new();
         let mut buf = String::new();
         let mut bytes = resp.bytes_stream();
         while let Some(chunk) = bytes.next().await {
@@ -273,11 +409,19 @@ impl ProviderClient for OllamaProvider {
                     Err(_) => continue,
                 };
 
-                if let Some(msg) = parsed.message
-                    && !msg.content.is_empty()
-                {
-                    out.push_str(&msg.content);
-                    on_event(Event::TextDelta(msg.content));
+                if let Some(msg) = parsed.message {
+                    if !msg.content.is_empty() {
+                        out.push_str(&msg.content);
+                        on_event(Event::TextDelta(msg.content));
+                    }
+                    if !msg.tool_calls.is_empty() {
+                        let chunk_calls = Self::wire_tool_calls_to_tool_calls(&msg.tool_calls);
+                        let n_before = stream_tool_calls.len();
+                        Self::merge_tool_calls_unique(&mut stream_tool_calls, chunk_calls);
+                        for tc in stream_tool_calls.iter().skip(n_before) {
+                            on_event(Event::ToolCall(tc.clone()));
+                        }
+                    }
                 }
 
                 if parsed.done {
@@ -289,7 +433,7 @@ impl ProviderClient for OllamaProvider {
         let resp = Response {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OLLAMA_MODEL)),
             message: Message::text(Role::Assistant, out),
-            tool_calls: Vec::new(),
+            tool_calls: stream_tool_calls,
         };
         on_event(Event::Completed(resp.clone()));
         Ok(resp)
@@ -321,5 +465,30 @@ mod tests {
         let parsed: OllamaChatStreamChunk = serde_json::from_str(json).unwrap();
         assert!(!parsed.done);
         assert_eq!(parsed.message.unwrap().content, "hi");
+    }
+
+    #[test]
+    fn parses_chat_response_tool_calls() {
+        let json = r#"{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "index": 0,
+                            "name": "add",
+                            "arguments": {"a": 19, "b": 23}
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let parsed: OllamaChatResponse = serde_json::from_str(json).unwrap();
+        let calls = OllamaProvider::wire_tool_calls_to_tool_calls(&parsed.message.tool_calls);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "add");
+        assert_eq!(calls[0].id.as_deref(), Some("ollama-0"));
     }
 }

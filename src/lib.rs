@@ -17,7 +17,7 @@ pub use crate::providers::ListModels;
 pub use crate::types::{
     ContentPart, DEFAULT_ANTHROPIC_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_OLLAMA_MODEL,
     DEFAULT_OPENAI_MODEL, Event, Message, Model, ModelInfo, Provider, Response, ResponseRequest,
-    Role,
+    Role, ToolCall, ToolSpec,
 };
 
 /// Send a single user string per request, or call [`Prompt::list_models`].

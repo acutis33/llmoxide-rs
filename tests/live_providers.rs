@@ -11,6 +11,7 @@ fn text_from_parts(parts: &[ContentPart]) -> String {
         .iter()
         .map(|p| match p {
             ContentPart::Text(t) => t.to_string(),
+            ContentPart::ToolCall { .. } => "".to_string(),
             ContentPart::ToolResult { content, .. } => content.to_string(),
         })
         .collect::<Vec<String>>()
