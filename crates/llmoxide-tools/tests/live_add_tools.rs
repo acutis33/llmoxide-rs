@@ -3,8 +3,12 @@
 //! ```bash
 //! cargo test -p llmoxide-tools --test live_add_tools -- --ignored --nocapture
 //! ```
+//!
+//! Includes **`live_openai_add_tool_stream`** and **`live_anthropic_add_tool_stream`**
+//! (`run_with_tools_stream_text` + OpenAI / Anthropic).
 
-use llmoxide_tools::{RunConfig, ToolMeta, ToolRegistry, ToolRunnerText};
+use llmoxide::Event;
+use llmoxide_tools::{RunConfig, ToolMeta, ToolRegistry, ToolRunnerStreamText, ToolRunnerText};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -62,6 +66,106 @@ async fn live_openai_add_tool() -> Result<(), Box<dyn Error>> {
         .await?;
 
     assert_answer_contains_42(&resp.text().unwrap_or_default());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_openai_add_tool_stream() -> Result<(), Box<dyn Error>> {
+    let _ = dotenvy::dotenv();
+    let Some(key) = env("OPENAI_API_KEY") else {
+        eprintln!("skipping: OPENAI_API_KEY not set");
+        return Ok(());
+    };
+
+    let mut tool_events = 0usize;
+    let mut text_delta_events = 0usize;
+    let mut completed_events = 0usize;
+
+    let tools = make_registry();
+    let mut on_event = |ev: Event| match ev {
+        Event::ToolCall(_) => tool_events += 1,
+        Event::TextDelta(t) => {
+            if !t.is_empty() {
+                text_delta_events += 1;
+            }
+        }
+        Event::Completed(_) => completed_events += 1,
+    };
+
+    let resp = llmoxide::openai(key)
+        .run_with_tools_stream_text(
+            ADD_PROMPT,
+            &tools,
+            RunConfig { max_rounds: 4 },
+            &mut on_event,
+        )
+        .await?;
+
+    assert_answer_contains_42(&resp.text().unwrap_or_default());
+    assert!(
+        tool_events >= 1,
+        "expected >=1 ToolCall stream event, got {tool_events}"
+    );
+    assert!(
+        text_delta_events >= 1,
+        "expected >=1 non-empty TextDelta event, got {text_delta_events}"
+    );
+    assert_eq!(
+        completed_events, 1,
+        "expected exactly one Completed from the runner, got {completed_events}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_anthropic_add_tool_stream() -> Result<(), Box<dyn Error>> {
+    let _ = dotenvy::dotenv();
+    let Some(key) = env("ANTHROPIC_API_KEY") else {
+        eprintln!("skipping: ANTHROPIC_API_KEY not set");
+        return Ok(());
+    };
+
+    let mut tool_events = 0usize;
+    let mut text_delta_events = 0usize;
+    let mut completed_events = 0usize;
+
+    let tools = make_registry();
+    let mut on_event = |ev: Event| match ev {
+        Event::ToolCall(_) => tool_events += 1,
+        Event::TextDelta(t) => {
+            if !t.is_empty() {
+                text_delta_events += 1;
+            }
+        }
+        Event::Completed(_) => completed_events += 1,
+    };
+
+    let resp = llmoxide::anthropic(key)
+        .run_with_tools_stream_text(
+            ADD_PROMPT,
+            &tools,
+            RunConfig { max_rounds: 4 },
+            &mut on_event,
+        )
+        .await?;
+
+    assert_answer_contains_42(&resp.text().unwrap_or_default());
+    assert!(
+        tool_events >= 1,
+        "expected >=1 ToolCall stream event, got {tool_events}"
+    );
+    assert!(
+        text_delta_events >= 1,
+        "expected >=1 non-empty TextDelta event, got {text_delta_events}"
+    );
+    assert_eq!(
+        completed_events, 1,
+        "expected exactly one Completed from the runner, got {completed_events}"
+    );
+
     Ok(())
 }
 

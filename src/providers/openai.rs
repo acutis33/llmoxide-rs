@@ -7,7 +7,7 @@ use crate::types::{
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Deserialize)]
 struct OpenAiModelsResponse {
@@ -511,6 +511,8 @@ impl ProviderClient for OpenAiProvider {
 
         let mut out = String::new();
         let mut tool_calls: HashMap<String, (Option<String>, String)> = HashMap::new();
+        // call_ids already emitted via incremental SSE (or synthetic emits from completed).
+        let mut emitted_stream_tool_ids: HashSet<String> = HashSet::new();
         let mut data_buf = String::new();
         let mut frames = Vec::new();
 
@@ -617,6 +619,7 @@ impl ProviderClient for OpenAiProvider {
                                 name,
                                 arguments: args,
                             }));
+                            emitted_stream_tool_ids.insert(call_id.to_string());
                         }
                     }
                 } else if ev == "response.completed" {
@@ -631,10 +634,25 @@ impl ProviderClient for OpenAiProvider {
                     }
                     Self::emit_assistant_text_tail(&mut out, message_text.as_str(), on_event);
 
+                    let extracted_tool_calls =
+                        v.as_ref().map(Self::extract_tool_calls).unwrap_or_default();
+
+                    for tc in &extracted_tool_calls {
+                        let already = tc.id.as_ref().is_some_and(|id| {
+                            !id.is_empty() && emitted_stream_tool_ids.contains(id.as_str())
+                        });
+                        if !already {
+                            on_event(Event::ToolCall(tc.clone()));
+                            if let Some(id) = tc.id.clone().filter(|s| !s.is_empty()) {
+                                emitted_stream_tool_ids.insert(id);
+                            }
+                        }
+                    }
+
                     let resp = Response {
                         model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OPENAI_MODEL)),
                         message: Message::text(Role::Assistant, out.clone()),
-                        tool_calls: Vec::new(),
+                        tool_calls: extracted_tool_calls,
                     };
                     on_event(Event::Completed(resp.clone()));
                     return Ok(resp);
@@ -642,6 +660,8 @@ impl ProviderClient for OpenAiProvider {
             }
         }
 
+        // Stream ended without `response.completed` (unusual). Best-effort: no tool_calls in
+        // Response unless they were assembled from incremental events (those only hit `on_event`).
         Ok(Response {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OPENAI_MODEL)),
             message: Message::text(Role::Assistant, out),
@@ -682,6 +702,28 @@ mod tests {
         }"#;
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(OpenAiProvider::extract_output_text(&v), "hi");
+    }
+
+    #[test]
+    fn extract_tool_calls_from_response_completed_envelope() {
+        let json = r#"{
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_abc",
+                        "name": "add",
+                        "arguments": {"a": 19, "b": 23}
+                    }
+                ]
+            }
+        }"#;
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let calls = OpenAiProvider::extract_tool_calls(&v);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "add");
+        assert_eq!(calls[0].id.as_deref(), Some("call_abc"));
     }
 
     #[test]

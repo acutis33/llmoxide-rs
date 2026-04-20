@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::providers::{ListModels, ProviderApi, ProviderClient};
-use crate::sse::drain_sse_frames;
+use crate::sse::{SseFrame, drain_sse_frames};
 use crate::types::{
     ContentPart, DEFAULT_ANTHROPIC_MODEL, Event, Message, Model, ModelInfo, Provider, Response,
     ResponseRequest, Role, ToolCall, ToolSpec,
@@ -8,6 +8,33 @@ use crate::types::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::collections::HashMap;
+
+/// When **`LLMOXIDE_DEBUG_ANTHROPIC_STREAM`** or **`LLMOXIDE_DEBUG_TOOLS_STREAM`** is `1`, `true`, or
+/// `yes`, Anthropic SSE parsing logs diagnostics to stderr (parse skips, tool JSON assembly,
+/// fallthrough responses).
+pub fn anthropic_stream_debug_enabled() -> bool {
+    matches!(
+        std::env::var("LLMOXIDE_DEBUG_ANTHROPIC_STREAM").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    ) || matches!(
+        std::env::var("LLMOXIDE_DEBUG_TOOLS_STREAM").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+fn anthropic_stream_dbg(msg: impl std::fmt::Display) {
+    if anthropic_stream_debug_enabled() {
+        eprintln!("[llmoxide anthropic stream] {msg}");
+    }
+}
+
+fn dbg_trim(s: &str, max_chars: usize) -> String {
+    let mut t: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        t.push('…');
+    }
+    t
+}
 
 #[derive(Debug, Deserialize)]
 struct AnthropicModelsResponse {
@@ -191,6 +218,187 @@ impl AnthropicProvider {
         }
 
         out
+    }
+
+    /// Applies one SSE JSON payload from the Messages streaming API.
+    /// Returns `Some(response)` when `message_stop` is observed.
+    fn apply_stream_json_event<F>(
+        v: &serde_json::Value,
+        out: &mut String,
+        tool_calls: &mut HashMap<String, (Option<String>, Option<String>, String)>,
+        finished_tool_calls: &mut Vec<ToolCall>,
+        body: &serde_json::Value,
+        on_event: &mut F,
+    ) -> Option<Response>
+    where
+        F: FnMut(Event) + ?Sized,
+    {
+        let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if t == "content_block_start" {
+            let idx = v
+                .get("index")
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            if let Some(block) = v.get("content_block")
+                && block.get("type").and_then(|x| x.as_str()) == Some("tool_use")
+            {
+                let id = block
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+                let name = block
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+                // Streaming sends `input: {}` as a placeholder; JSON is built entirely from
+                // `input_json_delta.partial_json`. Seeding `raw` with "{}" breaks concatenation.
+                let raw = match block.get("input") {
+                    Some(input) if input.as_object().map(|obj| obj.is_empty()).unwrap_or(false) => {
+                        String::new()
+                    }
+                    Some(input) => input.to_string(),
+                    None => String::new(),
+                };
+                anthropic_stream_dbg(format!(
+                    "content_block_start tool_use index={idx} id={id:?} name={name:?} input_seed_len={}",
+                    raw.len()
+                ));
+                tool_calls.insert(idx, (id, name, raw));
+            }
+        } else if t == "content_block_delta" {
+            if let Some(delta) = v.get("delta") {
+                let dt = delta.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if dt == "text_delta"
+                    && let Some(text) = delta.get("text").and_then(|x| x.as_str())
+                {
+                    out.push_str(text);
+                    on_event(Event::TextDelta(text.to_string()));
+                } else if dt == "input_json_delta"
+                    && let Some(partial) = delta.get("partial_json").and_then(|x| x.as_str())
+                {
+                    let idx = v
+                        .get("index")
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "0".to_string());
+                    let entry =
+                        tool_calls
+                            .entry(idx.clone())
+                            .or_insert((None, None, String::new()));
+                    entry.2.push_str(partial);
+                    anthropic_stream_dbg(format!(
+                        "input_json_delta index={idx} partial_len={} accumulated_len={}",
+                        partial.len(),
+                        entry.2.len()
+                    ));
+                }
+            }
+        } else if t == "content_block_stop" {
+            let idx = v
+                .get("index")
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            if let Some((id, name_opt, raw)) = tool_calls.remove(&idx) {
+                let name = name_opt.unwrap_or_else(|| "tool".to_string());
+                if raw.is_empty() {
+                    anthropic_stream_dbg(format!(
+                        "content_block_stop index={idx} tool={name:?} id={id:?} raw empty — skip ToolCall"
+                    ));
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&raw) {
+                        Ok(args) => {
+                            anthropic_stream_dbg(format!(
+                                "content_block_stop index={idx} tool={name:?} parsed args ok (raw_len={})",
+                                raw.len()
+                            ));
+                            let tc = ToolCall {
+                                id,
+                                name,
+                                arguments: args,
+                            };
+                            on_event(Event::ToolCall(tc.clone()));
+                            finished_tool_calls.push(tc);
+                        }
+                        Err(e) => anthropic_stream_dbg(format!(
+                            "content_block_stop index={idx} tool={name:?} JSON parse FAILED: {e}; raw_len={} raw_prefix={:?}",
+                            raw.len(),
+                            dbg_trim(&raw, 200)
+                        )),
+                    }
+                }
+            }
+        } else if t == "message_stop" {
+            // Flush any still-open tool blocks (best-effort).
+            for (_idx, (id, name_opt, raw)) in tool_calls.drain() {
+                let name = name_opt.unwrap_or_else(|| "tool".to_string());
+                if raw.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(args) => {
+                        let tc = ToolCall {
+                            id,
+                            name,
+                            arguments: args,
+                        };
+                        on_event(Event::ToolCall(tc.clone()));
+                        finished_tool_calls.push(tc);
+                    }
+                    Err(e) => anthropic_stream_dbg(format!(
+                        "message_stop flush tool={name:?} JSON parse FAILED: {e}; raw_prefix={:?}",
+                        dbg_trim(&raw, 200)
+                    )),
+                }
+            }
+            let resp = Response {
+                model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL)),
+                message: Message::text(Role::Assistant, out.clone()),
+                tool_calls: std::mem::take(finished_tool_calls),
+            };
+            anthropic_stream_dbg(format!(
+                "message_stop assistant_text_len={} finished_tool_calls={}",
+                out.len(),
+                resp.tool_calls.len()
+            ));
+            on_event(Event::Completed(resp.clone()));
+            return Some(resp);
+        }
+        None
+    }
+
+    fn drain_stream_frames<F>(
+        frames: &mut Vec<SseFrame>,
+        out: &mut String,
+        tool_calls: &mut HashMap<String, (Option<String>, Option<String>, String)>,
+        finished_tool_calls: &mut Vec<ToolCall>,
+        body: &serde_json::Value,
+        on_event: &mut F,
+    ) -> Option<Response>
+    where
+        F: FnMut(Event) + ?Sized,
+    {
+        for frame in frames.drain(..) {
+            let v: serde_json::Value = match serde_json::from_str(&frame.data) {
+                Ok(v) => v,
+                Err(e) => {
+                    anthropic_stream_dbg(format!(
+                        "skip SSE frame: JSON parse error: {e}; data_prefix={:?}",
+                        dbg_trim(&frame.data, 240)
+                    ));
+                    continue;
+                }
+            };
+            if let Some(resp) = Self::apply_stream_json_event(
+                &v,
+                out,
+                tool_calls,
+                finished_tool_calls,
+                body,
+                on_event,
+            ) {
+                return Some(resp);
+            }
+        }
+        None
     }
 }
 
@@ -378,7 +586,16 @@ impl ProviderClient for AnthropicProvider {
             });
         }
 
+        anthropic_stream_dbg(format!(
+            "stream start model={} max_tokens={} tools_in_request={}",
+            body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL),
+            max_tokens,
+            req.tools.len()
+        ));
+
         let mut out = String::new();
+        // Tool calls assembled during this stream (matches emitted [`Event::ToolCall`]).
+        let mut finished_tool_calls: Vec<ToolCall> = Vec::new();
         // key: content block index (stringified), value: (tool_use_id, tool_name, raw_json)
         let mut tool_calls: HashMap<String, (Option<String>, Option<String>, String)> =
             HashMap::new();
@@ -391,105 +608,50 @@ impl ProviderClient for AnthropicProvider {
             data_buf.push_str(&s);
 
             drain_sse_frames(&mut data_buf, &mut frames)?;
-            for frame in frames.drain(..) {
-                let v: serde_json::Value = match serde_json::from_str(&frame.data) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-
-                let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                if t == "content_block_start" {
-                    let idx = v
-                        .get("index")
-                        .map(|x| x.to_string())
-                        .unwrap_or_else(|| "0".to_string());
-                    if let Some(block) = v.get("content_block")
-                        && block.get("type").and_then(|x| x.as_str()) == Some("tool_use")
-                    {
-                        let id = block
-                            .get("id")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string());
-                        let name = block
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string());
-                        let raw = if let Some(input) = block.get("input") {
-                            input.to_string()
-                        } else {
-                            String::new()
-                        };
-                        tool_calls.insert(idx, (id, name, raw));
-                    }
-                } else if t == "content_block_delta" {
-                    if let Some(delta) = v.get("delta") {
-                        let dt = delta.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                        if dt == "text_delta"
-                            && let Some(text) = delta.get("text").and_then(|x| x.as_str())
-                        {
-                            out.push_str(text);
-                            on_event(Event::TextDelta(text.to_string()));
-                        } else if dt == "input_json_delta"
-                            && let Some(partial) =
-                                delta.get("partial_json").and_then(|x| x.as_str())
-                        {
-                            let idx = v
-                                .get("index")
-                                .map(|x| x.to_string())
-                                .unwrap_or_else(|| "0".to_string());
-                            let entry =
-                                tool_calls.entry(idx).or_insert((None, None, String::new()));
-                            entry.2.push_str(partial);
-                        }
-                    }
-                } else if t == "content_block_stop" {
-                    let idx = v
-                        .get("index")
-                        .map(|x| x.to_string())
-                        .unwrap_or_else(|| "0".to_string());
-                    if let Some((id, name_opt, raw)) = tool_calls.remove(&idx) {
-                        let name = name_opt.unwrap_or_else(|| "tool".to_string());
-                        if !raw.is_empty()
-                            && let Ok(args) = serde_json::from_str::<serde_json::Value>(&raw)
-                        {
-                            on_event(Event::ToolCall(ToolCall {
-                                id,
-                                name,
-                                arguments: args,
-                            }));
-                        }
-                    }
-                } else if t == "message_stop" {
-                    // Flush any still-open tool blocks (best-effort).
-                    for (_idx, (id, name_opt, raw)) in tool_calls.drain() {
-                        let name = name_opt.unwrap_or_else(|| "tool".to_string());
-                        if !raw.is_empty()
-                            && let Ok(args) = serde_json::from_str::<serde_json::Value>(&raw)
-                        {
-                            on_event(Event::ToolCall(ToolCall {
-                                id: id.clone(),
-                                name,
-                                arguments: args,
-                            }));
-                        }
-                    }
-                    let resp = Response {
-                        model: Model::new(
-                            body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL),
-                        ),
-                        message: Message::text(Role::Assistant, out.clone()),
-                        tool_calls: Vec::new(),
-                    };
-                    on_event(Event::Completed(resp.clone()));
-                    return Ok(resp);
-                }
+            if let Some(resp) = Self::drain_stream_frames(
+                &mut frames,
+                &mut out,
+                &mut tool_calls,
+                &mut finished_tool_calls,
+                &body,
+                on_event,
+            ) {
+                return Ok(resp);
             }
         }
+
+        // Some stacks close the SSE connection without the final blank line between events.
+        // Treat any trailing buffer as complete so `message_stop` is observed.
+        if !data_buf.is_empty() {
+            anthropic_stream_dbg(format!(
+                "eof: flushing trailing SSE buffer ({} bytes) with synthetic delimiter",
+                data_buf.len()
+            ));
+            data_buf.push_str("\n\n");
+            drain_sse_frames(&mut data_buf, &mut frames)?;
+            if let Some(resp) = Self::drain_stream_frames(
+                &mut frames,
+                &mut out,
+                &mut tool_calls,
+                &mut finished_tool_calls,
+                &body,
+                on_event,
+            ) {
+                return Ok(resp);
+            }
+        }
+
+        anthropic_stream_dbg(format!(
+            "stream ended without message_stop (fallthrough) assistant_text_len={} finished_tool_calls={} pending_open_tool_blocks={}",
+            out.len(),
+            finished_tool_calls.len(),
+            tool_calls.len()
+        ));
 
         Ok(Response {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL)),
             message: Message::text(Role::Assistant, out),
-            tool_calls: Vec::new(),
+            tool_calls: finished_tool_calls,
         })
     }
 }
@@ -497,6 +659,110 @@ impl ProviderClient for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sse::drain_sse_frames;
+    use std::collections::HashMap;
+
+    #[test]
+    fn streaming_tool_use_with_empty_placeholder_input_accumulates_partial_json() {
+        let body = serde_json::json!({ "model": "claude-test" });
+        let mut out = String::new();
+        let mut tool_calls_map = HashMap::new();
+        let mut finished_tool_calls = Vec::new();
+        let mut noop = |_ev: Event| {};
+
+        let start = serde_json::json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_test",
+                "name": "add",
+                "input": {}
+            }
+        });
+        assert!(
+            AnthropicProvider::apply_stream_json_event(
+                &start,
+                &mut out,
+                &mut tool_calls_map,
+                &mut finished_tool_calls,
+                &body,
+                &mut noop,
+            )
+            .is_none()
+        );
+
+        let delta = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": "{\"a\":19,\"b\":23}"
+            }
+        });
+        AnthropicProvider::apply_stream_json_event(
+            &delta,
+            &mut out,
+            &mut tool_calls_map,
+            &mut finished_tool_calls,
+            &body,
+            &mut noop,
+        );
+
+        let stop = serde_json::json!({
+            "type": "content_block_stop",
+            "index": 0
+        });
+        AnthropicProvider::apply_stream_json_event(
+            &stop,
+            &mut out,
+            &mut tool_calls_map,
+            &mut finished_tool_calls,
+            &body,
+            &mut noop,
+        );
+
+        assert_eq!(finished_tool_calls.len(), 1);
+        assert_eq!(finished_tool_calls[0].name, "add");
+        assert_eq!(
+            finished_tool_calls[0].arguments,
+            serde_json::json!({ "a": 19, "b": 23 })
+        );
+    }
+
+    #[test]
+    fn eof_flush_delivers_message_stop_without_trailing_blank_line() {
+        let body = serde_json::json!({ "model": "claude-test" });
+        let mut out = String::new();
+        let mut tool_calls = HashMap::new();
+        let mut finished_tool_calls = Vec::new();
+
+        let mut buf = String::from("event: message_stop\ndata: {\"type\":\"message_stop\"}\n");
+        let mut frames = Vec::new();
+        drain_sse_frames(&mut buf, &mut frames).unwrap();
+        assert!(
+            frames.is_empty(),
+            "without an SSE blank-line delimiter, no complete frame should emit"
+        );
+
+        buf.push_str("\n\n");
+        drain_sse_frames(&mut buf, &mut frames).unwrap();
+
+        let mut noop = |_ev: Event| {};
+        let stopped = AnthropicProvider::drain_stream_frames(
+            &mut frames,
+            &mut out,
+            &mut tool_calls,
+            &mut finished_tool_calls,
+            &body,
+            &mut noop,
+        )
+        .is_some();
+        assert!(
+            stopped,
+            "expected completed SSE frame to parse message_stop"
+        );
+    }
 
     #[test]
     fn parses_models_response_into_model_info() {

@@ -9,4 +9,7 @@ mod registry;
 mod runner;
 
 pub use crate::registry::{ToolMeta, ToolRegistry};
-pub use crate::runner::{RunConfig, ToolRunner, ToolRunnerText};
+pub use crate::runner::{
+    RunConfig, ToolRunner, ToolRunnerStream, ToolRunnerStreamText, ToolRunnerText,
+    tools_stream_debug_enabled,
+};

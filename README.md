@@ -53,7 +53,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Tools (crate **`llmoxide-tools`**) work the same on every provider; register schemas, then
-`run_with_tools_text` on a `Prompt`:
+`run_with_tools_text` on a `Prompt`. Use **`run_with_tools_stream_text`** when you want
+**`llmoxide::Event::TextDelta`** / **`ToolCall`** callbacks during the loop (example:
+`crates/llmoxide-tools/examples/add_tool_stream.rs`). Set **`LLMOXIDE_DEBUG_TOOLS_STREAM=1`** for stderr
+logs from the runner plus the streaming example (rounds, tool-call counts, each event).
 
 ```toml
 [dependencies]
@@ -204,4 +207,4 @@ cargo test --test live_providers -- --ignored --nocapture
 cargo test -p llmoxide-tools --test live_add_tools -- --ignored --nocapture
 ```
 
-The second command exercises **tool calling** (`add`) against OpenAI, Anthropic, Gemini, and Ollama (set `LLMOXIDE_TEST_OLLAMA=1` or `OLLAMA_HOST` for local Ollama; use a model that supports tools).
+The second command exercises **tool calling** (`add`) against OpenAI, Anthropic, Gemini, and Ollama (set `LLMOXIDE_TEST_OLLAMA=1` or `OLLAMA_HOST` for local Ollama; use a model that supports tools). It also runs **`live_openai_add_tool_stream`** and **`live_anthropic_add_tool_stream`** (`run_with_tools_stream_text`).
