@@ -64,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         resp.text().map(|s| s.len())
                     );
                 }
+                _ => {}
             }
         }
         match ev {
@@ -73,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::ToolCall(tc) => eprintln!("[tool] {} {:?}", tc.name, tc.arguments),
             Event::Completed(_) => println!(),
+            _ => {}
         }
     };
 

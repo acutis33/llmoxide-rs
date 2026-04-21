@@ -28,6 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             llmoxide::Event::TextDelta(t) => print!("{t}"),
             llmoxide::Event::ToolCall(_call) => {}
             llmoxide::Event::Completed(_) => println!(),
+            _ => {}
         })
         .await?;
 

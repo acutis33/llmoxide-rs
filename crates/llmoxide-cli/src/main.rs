@@ -330,6 +330,7 @@ async fn main() -> Result<(), AnyError> {
                     Event::TextDelta(t) => print!("{t}"),
                     Event::ToolCall(_call) => {}
                     Event::Completed(_) => println!(),
+                    _ => {}
                 })
                 .await?;
         }
@@ -425,6 +426,7 @@ async fn main() -> Result<(), AnyError> {
                             }
                             println!();
                         }
+                        _ => {}
                     })
                     .await;
 

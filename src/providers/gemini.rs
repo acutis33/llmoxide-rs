@@ -140,6 +140,28 @@ impl GeminiProvider {
                             parts.push(serde_json::json!({ "text": t }));
                         }
                     }
+                    ContentPart::ImageBase64 { media_type, data } => {
+                        parts.push(serde_json::json!({
+                            "inlineData": {
+                                "mimeType": media_type,
+                                "data": data
+                            }
+                        }));
+                    }
+                    ContentPart::ImageUrl { url } => {
+                        parts.push(serde_json::json!({
+                            "fileData": {
+                                "mimeType": "image/jpeg",
+                                "fileUri": url
+                            }
+                        }));
+                    }
+                    ContentPart::Thinking { text, .. } => {
+                        if !text.is_empty() {
+                            parts.push(serde_json::json!({ "text": text }));
+                        }
+                    }
+                    ContentPart::Citation { .. } => {}
                     ContentPart::ToolCall {
                         name, arguments, ..
                     } => {
@@ -356,6 +378,9 @@ impl ProviderClient for GeminiProvider {
             model: Model::new(model),
             message: Message::text(Role::Assistant, out),
             tool_calls,
+            metadata: serde_json::Value::Null,
+            #[cfg(feature = "raw-json")]
+            raw_json: serde_json::from_str::<serde_json::Value>(&text).ok(),
         })
     }
 
@@ -438,6 +463,9 @@ impl ProviderClient for GeminiProvider {
             model: Model::new(model),
             message: Message::text(Role::Assistant, out),
             tool_calls,
+            metadata: serde_json::Value::Null,
+            #[cfg(feature = "raw-json")]
+            raw_json: None,
         };
         on_event(Event::Completed(resp.clone()));
         Ok(resp)

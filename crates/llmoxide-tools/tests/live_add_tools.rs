@@ -85,12 +85,10 @@ async fn live_openai_add_tool_stream() -> Result<(), Box<dyn Error>> {
     let tools = make_registry();
     let mut on_event = |ev: Event| match ev {
         Event::ToolCall(_) => tool_events += 1,
-        Event::TextDelta(t) => {
-            if !t.is_empty() {
-                text_delta_events += 1;
-            }
-        }
+        Event::TextDelta(t) if !t.is_empty() => text_delta_events += 1,
+        Event::TextDelta(_) => {}
         Event::Completed(_) => completed_events += 1,
+        _ => {}
     };
 
     let resp = llmoxide::openai(key)
@@ -135,12 +133,10 @@ async fn live_anthropic_add_tool_stream() -> Result<(), Box<dyn Error>> {
     let tools = make_registry();
     let mut on_event = |ev: Event| match ev {
         Event::ToolCall(_) => tool_events += 1,
-        Event::TextDelta(t) => {
-            if !t.is_empty() {
-                text_delta_events += 1;
-            }
-        }
+        Event::TextDelta(t) if !t.is_empty() => text_delta_events += 1,
+        Event::TextDelta(_) => {}
         Event::Completed(_) => completed_events += 1,
+        _ => {}
     };
 
     let resp = llmoxide::anthropic(key)

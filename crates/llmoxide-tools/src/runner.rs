@@ -339,10 +339,7 @@ impl ToolRunnerStream for Client {
 
         let resp = if resp.tool_calls.is_empty() && !streamed_tool_calls.is_empty() {
             stream_dbg("merging streamed tool_calls into Response (response had empty tool_calls)");
-            Response {
-                tool_calls: streamed_tool_calls,
-                ..resp
-            }
+            resp.with_tool_calls(streamed_tool_calls)
         } else {
             resp
         };

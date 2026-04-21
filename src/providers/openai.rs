@@ -119,6 +119,21 @@ impl OpenAiProvider {
                                 "type": part_type,
                                 "text": t
                             })),
+                            ContentPart::ImageUrl { url } => Some(serde_json::json!({
+                                "type": "input_image",
+                                "image_url": url,
+                            })),
+                            ContentPart::ImageBase64 { media_type, data } => {
+                                Some(serde_json::json!({
+                                    "type": "input_image",
+                                    "image_url": format!("data:{media_type};base64,{data}"),
+                                }))
+                            }
+                            ContentPart::Thinking { text, .. } => Some(serde_json::json!({
+                                "type": part_type,
+                                "text": text,
+                            })),
+                            ContentPart::Citation { .. } => None,
                             ContentPart::ToolCall { .. } => None,
                             ContentPart::ToolResult { .. } => None,
                         })
@@ -458,6 +473,9 @@ impl ProviderClient for OpenAiProvider {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OPENAI_MODEL)),
             message: Message::text(Role::Assistant, output_text),
             tool_calls,
+            metadata: serde_json::Value::Null,
+            #[cfg(feature = "raw-json")]
+            raw_json: Some(v),
         })
     }
 
@@ -530,6 +548,9 @@ impl ProviderClient for OpenAiProvider {
                         model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OPENAI_MODEL)),
                         message: Message::text(Role::Assistant, out),
                         tool_calls: Vec::new(),
+                        metadata: serde_json::Value::Null,
+                        #[cfg(feature = "raw-json")]
+                        raw_json: None,
                     });
                 }
 
@@ -653,6 +674,9 @@ impl ProviderClient for OpenAiProvider {
                         model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OPENAI_MODEL)),
                         message: Message::text(Role::Assistant, out.clone()),
                         tool_calls: extracted_tool_calls,
+                        metadata: serde_json::Value::Null,
+                        #[cfg(feature = "raw-json")]
+                        raw_json: None,
                     };
                     on_event(Event::Completed(resp.clone()));
                     return Ok(resp);
@@ -666,6 +690,9 @@ impl ProviderClient for OpenAiProvider {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OPENAI_MODEL)),
             message: Message::text(Role::Assistant, out),
             tool_calls: Vec::new(),
+            metadata: serde_json::Value::Null,
+            #[cfg(feature = "raw-json")]
+            raw_json: None,
         })
     }
 }

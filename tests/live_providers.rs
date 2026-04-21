@@ -11,8 +11,13 @@ fn text_from_parts(parts: &[ContentPart]) -> String {
         .iter()
         .map(|p| match p {
             ContentPart::Text(t) => t.to_string(),
+            ContentPart::Thinking { text, .. } => text.clone(),
             ContentPart::ToolCall { .. } => "".to_string(),
             ContentPart::ToolResult { content, .. } => content.to_string(),
+            ContentPart::ImageUrl { .. }
+            | ContentPart::ImageBase64 { .. }
+            | ContentPart::Citation { .. } => "".to_string(),
+            _ => "".to_string(),
         })
         .collect::<Vec<String>>()
         .join("")
@@ -36,15 +41,15 @@ async fn smoke_stream(client: &Client) -> Result<(usize, bool), Box<dyn Error>> 
     let mut completed = false;
     let _final = client
         .stream(req, |ev| match ev {
-            Event::TextDelta(t) => {
-                if !t.is_empty() {
-                    deltas += 1;
-                }
+            Event::TextDelta(t) if !t.is_empty() => {
+                deltas += 1;
             }
+            Event::TextDelta(_) => {}
             Event::ToolCall(_call) => {}
             Event::Completed(_) => {
                 completed = true;
             }
+            _ => {}
         })
         .await?;
     Ok((deltas, completed))

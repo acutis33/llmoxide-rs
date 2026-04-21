@@ -116,26 +116,56 @@ impl AnthropicProvider {
                 let content = m
                     .content
                     .iter()
-                    .map(|p| match p {
-                        ContentPart::Text(t) => serde_json::json!({
+                    .filter_map(|p| match p {
+                        ContentPart::Text(t) => Some(serde_json::json!({
                             "type": "text",
                             "text": t
-                        }),
+                        })),
+                        ContentPart::ImageUrl { url } => Some(serde_json::json!({
+                            "type": "image",
+                            "source": { "type": "url", "url": url }
+                        })),
+                        ContentPart::ImageBase64 { media_type, data } => Some(serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data
+                            }
+                        })),
+                        ContentPart::Thinking { text, signature } => {
+                            if m.role == Role::Assistant {
+                                let mut block = serde_json::json!({
+                                    "type": "thinking",
+                                    "thinking": text
+                                });
+                                if let Some(s) = signature {
+                                    block["signature"] = serde_json::json!(s);
+                                }
+                                Some(block)
+                            } else {
+                                Some(serde_json::json!({
+                                    "type": "text",
+                                    "text": text
+                                }))
+                            }
+                        }
+                        ContentPart::Citation { .. } => None,
                         ContentPart::ToolCall {
                             id,
                             name,
                             arguments,
-                        } => serde_json::json!({
+                        } => Some(serde_json::json!({
                             "type": "tool_use",
                             "id": id,
                             "name": name,
                             "input": Self::tool_use_input(arguments),
-                        }),
-                        ContentPart::ToolResult { id, content, .. } => serde_json::json!({
+                        })),
+                        ContentPart::ToolResult { id, content, .. } => Some(serde_json::json!({
                             "type": "tool_result",
                             "tool_use_id": id,
                             "content": content.to_string(),
-                        }),
+                        })),
                     })
                     .collect::<Vec<_>>();
 
@@ -353,6 +383,9 @@ impl AnthropicProvider {
                 model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL)),
                 message: Message::text(Role::Assistant, out.clone()),
                 tool_calls: std::mem::take(finished_tool_calls),
+                metadata: serde_json::Value::Null,
+                #[cfg(feature = "raw-json")]
+                raw_json: None,
             };
             anthropic_stream_dbg(format!(
                 "message_stop assistant_text_len={} finished_tool_calls={}",
@@ -531,6 +564,9 @@ impl ProviderClient for AnthropicProvider {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL)),
             message: Message::text(Role::Assistant, out),
             tool_calls,
+            metadata: serde_json::Value::Null,
+            #[cfg(feature = "raw-json")]
+            raw_json: Some(v),
         })
     }
 
@@ -652,6 +688,9 @@ impl ProviderClient for AnthropicProvider {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_ANTHROPIC_MODEL)),
             message: Message::text(Role::Assistant, out),
             tool_calls: finished_tool_calls,
+            metadata: serde_json::Value::Null,
+            #[cfg(feature = "raw-json")]
+            raw_json: None,
         })
     }
 }

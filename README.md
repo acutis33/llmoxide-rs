@@ -55,8 +55,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Tools (crate **`llmoxide-tools`**) work the same on every provider; register schemas, then
 `run_with_tools_text` on a `Prompt`. Use **`run_with_tools_stream_text`** when you want
 **`llmoxide::Event::TextDelta`** / **`ToolCall`** callbacks during the loop (example:
-`crates/llmoxide-tools/examples/add_tool_stream.rs`). Set **`LLMOXIDE_DEBUG_TOOLS_STREAM=1`** for stderr
-logs from the runner plus the streaming example (rounds, tool-call counts, each event).
+`crates/llmoxide-tools/examples/add_tool_stream.rs`).
+
+Debugging:
+
+- Set **`LLMOXIDE_DEBUG_TOOLS_STREAM=1`** for stderr logs from the tools runner (rounds, tool-call
+  counts, response summaries).
+- Set **`LLMOXIDE_DEBUG_ANTHROPIC_STREAM=1`** (or reuse `LLMOXIDE_DEBUG_TOOLS_STREAM=1`) for stderr
+  logs from the Anthropic SSE parser (tool JSON assembly, parse failures, fallthrough).
 
 ```toml
 [dependencies]
@@ -176,6 +182,36 @@ Chain `.model("model-id")` or `.max_output_tokens(n)` before `.send` / `.stream`
 them. With the default `new_auto()` behavior, the first model from the provider list is used when
 you do not set `.model`; if that does not match your account (for example some Anthropic setups),
 set `.model("…")` explicitly or pick an id from `.list_models().await`.
+
+### Multimodal messages and extensions
+
+`Message` content is a list of [`ContentPart`](https://docs.rs/llmoxide/latest/llmoxide/enum.ContentPart.html)
+values. Besides plain `Text` and tool parts, the enum includes **images** (`ImageUrl`,
+`ImageBase64`), **reasoning text** (`Thinking`, mapped to native formats where the provider supports
+it), and an **opaque** `Citation` payload for references. Provider adapters decide what can be sent
+on each turn (for example Ollama attaches base64 images on **user** messages only; `ImageUrl` may be
+unsupported on some backends).
+
+For response-time fields that do not fit a stable shape yet (citations, safety metadata, usage
+details), check **`Response::metadata`** (and optionally the `raw-json` feature for the full provider
+payload). The API stays **`#[non_exhaustive]`** so new variants and metadata keys can appear without
+forcing a major bump for every provider addition.
+
+### Stability / compatibility
+
+This repo is still early-stage. Until `1.0`:
+
+- **Public API may change** between minor versions (`0.x`).
+- Provider streaming details are best-effort; the crate aims to keep the *high-level* contract
+  stable (e.g. `Response::text()`, tool calling loop behavior), while adapters may need updates as
+  providers evolve.
+
+Tool-calling + streaming invariants (`llmoxide-tools`):
+
+- `run_with_tools_stream_text` emits **exactly one** final `Event::Completed` (for the last
+  assistant message).
+- Tool-calling rounds may have **empty assistant text** (e.g. a turn that only emits a `tool_use`
+  block).
 
 ### CLI
 

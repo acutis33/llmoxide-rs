@@ -141,12 +141,13 @@ impl OllamaProvider {
         let mut out = Vec::new();
         for m in messages {
             match m.role {
-                Role::System | Role::User => {
+                Role::System => {
                     let text: String = m
                         .content
                         .iter()
                         .filter_map(|p| match p {
                             ContentPart::Text(t) => Some(t.as_str()),
+                            ContentPart::Thinking { text, .. } => Some(text.as_str()),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -154,12 +155,33 @@ impl OllamaProvider {
                     if text.is_empty() {
                         continue;
                     }
-                    let role = if m.role == Role::System {
-                        "system"
-                    } else {
-                        "user"
-                    };
-                    out.push(serde_json::json!({ "role": role, "content": text }));
+                    out.push(serde_json::json!({ "role": "system", "content": text }));
+                }
+                Role::User => {
+                    let mut text = String::new();
+                    let mut images: Vec<String> = Vec::new();
+                    for part in &m.content {
+                        match part {
+                            ContentPart::Text(t) => text.push_str(t),
+                            ContentPart::Thinking { text: th, .. } => text.push_str(th),
+                            ContentPart::ImageBase64 { data, .. } => images.push(data.clone()),
+                            ContentPart::ImageUrl { .. }
+                            | ContentPart::Citation { .. }
+                            | ContentPart::ToolCall { .. }
+                            | ContentPart::ToolResult { .. } => {}
+                        }
+                    }
+                    if text.is_empty() && images.is_empty() {
+                        continue;
+                    }
+                    let mut msg = serde_json::json!({
+                        "role": "user",
+                        "content": text,
+                    });
+                    if !images.is_empty() {
+                        msg["images"] = serde_json::json!(images);
+                    }
+                    out.push(msg);
                 }
                 Role::Assistant => {
                     let mut text = String::new();
@@ -168,6 +190,7 @@ impl OllamaProvider {
                     for part in &m.content {
                         match part {
                             ContentPart::Text(t) => text.push_str(t),
+                            ContentPart::Thinking { text: th, .. } => text.push_str(th),
                             ContentPart::ToolCall {
                                 id: _,
                                 name,
@@ -183,7 +206,10 @@ impl OllamaProvider {
                                 }));
                                 tc_idx += 1;
                             }
-                            ContentPart::ToolResult { .. } => {}
+                            ContentPart::ImageUrl { .. }
+                            | ContentPart::ImageBase64 { .. }
+                            | ContentPart::Citation { .. }
+                            | ContentPart::ToolResult { .. } => {}
                         }
                     }
                     if text.is_empty() && tool_calls_json.is_empty() {
@@ -344,6 +370,9 @@ impl ProviderClient for OllamaProvider {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OLLAMA_MODEL)),
             message: Message::text(Role::Assistant, parsed.message.content),
             tool_calls,
+            metadata: serde_json::Value::Null,
+            #[cfg(feature = "raw-json")]
+            raw_json: serde_json::from_str::<serde_json::Value>(&text).ok(),
         })
     }
 
@@ -434,6 +463,9 @@ impl ProviderClient for OllamaProvider {
             model: Model::new(body["model"].as_str().unwrap_or(DEFAULT_OLLAMA_MODEL)),
             message: Message::text(Role::Assistant, out),
             tool_calls: stream_tool_calls,
+            metadata: serde_json::Value::Null,
+            #[cfg(feature = "raw-json")]
+            raw_json: None,
         };
         on_event(Event::Completed(resp.clone()));
         Ok(resp)

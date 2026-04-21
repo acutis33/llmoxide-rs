@@ -2,9 +2,22 @@
 name = "llmoxide"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+description = "Provider-agnostic Rust SDK for OpenAI, Anthropic, Gemini, and Ollama (streaming + tools)"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/acutis33/llmoxide-rs"
+homepage = "https://github.com/acutis33/llmoxide-rs"
+documentation = "https://docs.rs/llmoxide"
+keywords = ["llm", "openai", "anthropic", "gemini", "ollama"]
+categories = ["api-bindings"]
 
 [workspace]
 members = [".", "crates/llmoxide-cli", "crates/llmoxide-tools"]
+
+[features]
+# Include provider-native raw JSON payloads on `Response`.
+raw-json = []
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
